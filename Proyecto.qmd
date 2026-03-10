@@ -1,0 +1,92 @@
+---
+title: "Proyecto"
+author: "Pedro Gutiérrez"
+format: html
+editor: visual
+---
+
+```{r}
+#| code-fold: true
+
+# Cargamos librerias
+library(tidyquant)
+library(tidyverse)
+library(tseries)
+library(forecast)
+
+```
+
+```{r}
+#| code-fold: true
+
+# Definimos las divisas.
+simbolos = c("MXN=X", "EURUSD=X", "EURMXN=X")
+
+data_forex = tq_get(simbolos,
+                     get = "stock.prices",
+                     from = "2024-01-01",
+                     to = Sys.Date()) %>%
+  select(symbol, date, close) %>%
+  spread(symbol, close) %>%
+  drop_na()
+
+```
+
+```{r}
+#| code-fold: true
+
+# Calculamos el diferencial del arbitraje
+# Usamos logaritmos para que el diferencial sea lineal
+data_arbitraje = data_forex %>%
+  mutate(
+    tipo_sintetico = `EURMXN=X` / `EURUSD=X`,
+    spread = log(`MXN=X`) - log(tipo_sintetico)
+  )
+
+plot.ts(data_arbitraje$spread, 
+        main = "Diferencial de arbitraje triangular (Log)",
+        col = "blue", ylab = "Spread", xlab = "Tiempo")
+abline(h = 0, col = "red", lty = 2)
+
+```
+
+```{r}
+#| code-fold: true
+
+# Prueba de raíz unitaria (Estacionariedad)
+prueba_adf = adf.test(data_arbitraje$spread)
+print(prueba_adf) 
+
+```
+
+
+```{r}
+#| code-fold: true
+
+# Modelo ARIMA
+modelo_arima = auto.arima(data_arbitraje$spread, 
+                           stepwise = FALSE, 
+                           approximation = FALSE)
+summary(modelo_arima)
+
+```
+
+```{r}
+#| code-fold: true
+
+# Pronóstico a 10 períodos
+pronostico = forecast(modelo_arima, h = 10)
+plot(pronostico, main = "Pronóstico del Spread de Arbitraje (10 días)")
+
+```
+
+```{r}
+#| code-fold: true
+
+# Evaluación de ruido blanco
+checkresiduals(modelo_arima)
+
+```
+
+
+
