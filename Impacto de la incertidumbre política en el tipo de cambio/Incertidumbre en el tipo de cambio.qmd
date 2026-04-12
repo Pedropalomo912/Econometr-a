@@ -1,0 +1,415 @@
+---
+title: "Incertidumbre en el tipo de cambio"
+author: "Pedro Ángel Gutiérrez Palomo"
+format: html
+editor: visual
+---
+
+Descripción: Este script busca realizar un análisis econométrico con el fin de identificar la relación entre los eventos políticos de un país (incertidumbre política), para este estudio México, con el tipo de cambio MXN/USD.
+
+# 1. PREPARACIÓN Y LIBRERÍAS (Framework)
+
+```{r}
+
+library(quantmod)   # Descarga de datos financieros desde Yahoo Finance
+library(urca)       # Pruebas de raíces unitarias (ADF, Zivot-Andrews)
+library(vars)       # Modelos VAR y Causalidad de Granger
+library(rugarch)    # Modelos GARCH para volatilidad
+library(tseries)    # Prueba ADF estándar
+library(ggplot2)    # Gráficas de publicación
+library(dplyr)      # Manipulación de datos
+library(tidyr)      # Formato largo/ancho
+library(lubridate)  # Manejo de fechas
+library(gridExtra)  # Combinar múltiples gráficas
+library(xtable)     # Exportar tablas a LaTeX
+library(scales)     # Formato de ejes
+library(patchwork)  # Layout de gráficas
+
+```
+
+# 2. EXTRACCIÓN DE DATOS DESDE LA NUBE
+
+```{r}
+
+# Definición de ventana temporal
+fecha_inicio <- "2019-01-01"
+fecha_fin    <- "2024-12-31"
+
+tc_xts <- getSymbols("MXNUSD=X", src = "yahoo",
+                     from = fecha_inicio, to = fecha_fin,
+                     auto.assign = FALSE)
+
+# Descarga del IPC de la Bolsa Mexicana de Valores 
+ipc_xts <- getSymbols("^MXX", src = "yahoo",
+                      from = fecha_inicio, to = fecha_fin,
+                      auto.assign = FALSE)
+
+# Extraer precio ajustado de cada objeto xts capturado
+tc_raw  <- Ad(tc_xts)   # Tipo de cambio ajustado
+ipc_raw <- Ad(ipc_xts)  # IPC ajustado
+
+tc_raw  <- na.approx(tc_raw,  na.rm = FALSE)
+ipc_raw <- na.approx(ipc_raw, na.rm = FALSE)
+
+# Convertir a MXN por USD 
+tc_mxn <- 1 / tc_raw
+colnames(tc_mxn) <- "TC_MXN_USD"
+
+```
+
+# 3.Preparacion de datos
+
+```{r}
+# Ruta del excel
+ruta_epu <- "Mexico_Policy_Uncertainty_Data.xlsx"
+
+epu_raw <- read_excel(
+  path      = ruta_epu,
+  sheet     = "Mexican News-Based Index",  # Nombre exacto de la hoja
+  col_types = c("text", "numeric", "numeric")  # Year=texto, Month y EPU=numérico
+)
+
+epu_raw <- epu_raw[!is.na(epu_raw$Month), ]
+colnames(epu_raw) <- c("Year", "Month", "EPU")
+epu_raw$fecha_mes <- as.Date(
+  paste(epu_raw$Year, sprintf("%02d", as.integer(epu_raw$Month)), "01", sep = "-")
+)
+
+# Filtrar solo el período de análisis (2019-2024) para alinear con el TC
+epu_mensual <- epu_raw[
+  epu_raw$fecha_mes >= as.Date(fecha_inicio) &
+  epu_raw$fecha_mes <= as.Date(fecha_fin),
+  c("fecha_mes", "EPU")
+]
+
+# Guardar fechas del TC para usarlas en el merge
+fechas_tc <- index(tc_mxn)
+
+```
+
+```{r}
+
+datos_xts <- merge(tc_mxn, ipc_raw, join = "inner")
+colnames(datos_xts) <- c("TC", "IPC")
+
+# Convertir a dataframe convencional
+df <- data.frame(
+  fecha        = index(datos_xts),
+  TC           = as.numeric(datos_xts$TC),
+  IPC          = as.numeric(datos_xts$IPC),
+  stringsAsFactors = FALSE
+)
+
+```
+
+```{r}
+
+# Crear dataframe diario con todas las fechas del TC
+fechas_diarias <- data.frame(fecha = as.Date(fechas_tc))
+
+# Preparar EPU mensual para el merge
+epu_mensual_merge <- data.frame(
+  fecha = as.Date(epu_mensual$fecha_mes),
+  EPU   = epu_mensual$EPU
+)
+
+# Merge: traer valores EPU en los días que coinciden con inicio de mes
+epu_df <- merge(fechas_diarias, epu_mensual_merge, by = "fecha", all.x = TRUE)
+
+# Interpolación lineal para los días sin valor EPU (días que no son inicio de mes)
+# approx() con method="linear" y rule=2 extiende el último valor en los extremos
+epu_df$EPU <- approx(
+  x      = as.numeric(epu_df$fecha[!is.na(epu_df$EPU)]),
+  y      = epu_df$EPU[!is.na(epu_df$EPU)],
+  xout   = as.numeric(epu_df$fecha),
+  method = "linear",
+  rule   = 2   # Extiende con el valor más cercano en los extremos del rango
+)$y
+
+df <- merge(df, epu_df, by = "fecha", all.x = TRUE)
+
+# Limpiar NAs residuales
+df <- na.omit(df)
+
+# Calcular logaritmos (estabilizan varianza y facilitan interpretación %)
+df$log_TC  <- log(df$TC)
+df$log_IPC <- log(df$IPC)
+df$log_EPU <- log(df$EPU)
+
+# Calcular rendimientos (diferencias logarítmicas = retornos diarios %)
+df$ret_TC  <- c(NA, diff(df$log_TC))
+df$ret_IPC <- c(NA, diff(df$log_IPC))
+df$ret_EPU <- c(NA, diff(df$log_EPU))
+df <- na.omit(df)
+
+```
+
+```{r}
+
+vars_desc <- c("TC", "IPC", "EPU", "ret_TC", "ret_IPC")
+tabla_desc <- data.frame(
+  Variable   = vars_desc,
+  N          = sapply(vars_desc, function(v) sum(!is.na(df[[v]]))),
+  Media      = sapply(vars_desc, function(v) round(mean(df[[v]], na.rm=TRUE), 4)),
+  Mediana    = sapply(vars_desc, function(v) round(median(df[[v]], na.rm=TRUE), 4)),
+  Desv.Est   = sapply(vars_desc, function(v) round(sd(df[[v]], na.rm=TRUE), 4)),
+  Min        = sapply(vars_desc, function(v) round(min(df[[v]], na.rm=TRUE), 4)),
+  Max        = sapply(vars_desc, function(v) round(max(df[[v]], na.rm=TRUE), 4))
+)
+print(tabla_desc)
+
+# Exportar a LaTeX para el artículo
+print(xtable(tabla_desc,
+             caption = "Estadísticas Descriptivas de las Variables",
+             label = "tab:desc"),
+      include.rownames = FALSE)
+```
+
+# 4. Prueba de Raíces Unitarias.
+
+```{r}
+adf_tc_nivel <- adf.test(df$log_TC, k = 5)
+print(adf_tc_nivel)
+```
+
+```{r}
+adf_tc_diff <- adf.test(diff(df$log_TC), k = 5)
+print(adf_tc_diff)
+```
+
+```{r}
+adf_epu_nivel <- adf.test(df$log_EPU, k = 5)
+print(adf_epu_nivel)
+```
+
+```{r}
+adf_epu_diff <- adf.test(diff(df$log_EPU), k = 5)
+print(adf_epu_diff)
+```
+
+```{r}
+tabla_adf <- data.frame(
+  Serie          = c("log(TC) Nivel", "Δlog(TC)", "log(EPU) Nivel", "Δlog(EPU)"),
+  Estadístico    = c(round(adf_tc_nivel$statistic, 3),
+                     round(adf_tc_diff$statistic, 3),
+                     round(adf_epu_nivel$statistic, 3),
+                     round(adf_epu_diff$statistic, 3)),
+  p_valor        = c(round(adf_tc_nivel$p.value, 4),
+                     round(adf_tc_diff$p.value, 4),
+                     round(adf_epu_nivel$p.value, 4),
+                     round(adf_epu_diff$p.value, 4)),
+  Conclusión     = c("No estacionaria", "Estacionaria",
+                     "No estacionaria", "Estacionaria"),
+  Orden          = c("I(1)", "I(0)", "I(1)", "I(0)")
+)
+print(tabla_adf)
+print(xtable(tabla_adf, caption = "Resultados Prueba ADF", label = "tab:adf"),
+      include.rownames = FALSE)
+```
+
+```{r}
+
+za_tc <- ur.za(df$log_TC, model = "both", lag = 5)
+cat("\nResumen Zivot-Andrews (Tipo de Cambio):\n")
+print(summary(za_tc))
+ 
+fecha_quiebre_tc <- df$fecha[za_tc@bpoint]
+cat(sprintf("\n✓ Quiebre estructural detectado en: %s\n", fecha_quiebre_tc))
+cat("  Estadístico τ:", round(za_tc@teststat, 3), "\n")
+cat("  Valor crítico al 5%: -4.80\n")
+cat("  Interpretación: Si τ < -4.80 → rechazamos H0 de raíz unitaria\n")
+ 
+cat("\n--- Prueba Zivot-Andrews: EPU ---\n")
+za_epu <- ur.za(df$log_EPU, model = "both", lag = 5)
+print(summary(za_epu))
+fecha_quiebre_epu <- df$fecha[za_epu@bpoint]
+cat(sprintf("\n✓ Quiebre estructural en EPU detectado en: %s\n", fecha_quiebre_epu))
+
+```
+
+# 4. MODELO VAR Y CAUSALIDAD (Requisito 25%)
+
+```{r}
+
+datos_var <- data.frame(
+  dTC  = df$ret_TC,
+  dEPU = df$ret_EPU,
+  dIPC = df$ret_IPC
+)
+datos_var <- na.omit(datos_var)
+
+```
+
+```{r}
+seleccion_lag <- VARselect(datos_var,
+                           lag.max = 10,   # Probar hasta 10 rezagos
+                           type    = "const")  # Incluir constante
+
+cat("Criterios de información por número de rezagos:\n")
+print(seleccion_lag$criteria)
+
+lag_optimo <- seleccion_lag$selection["SC(n)"]  # Usamos BIC (SC) por parsimonia
+cat(sprintf("\n✓ Rezago óptimo seleccionado (BIC/SC): %d\n", lag_optimo))
+```
+
+```{r}
+modelo_var <- VAR(datos_var,
+                  p    = lag_optimo,
+                  type = "const")  # Incluir constante (intercepto)
+
+cat("\nResumen del modelo VAR:\n")
+print(summary(modelo_var))
+```
+
+```{r}
+diag_serial <- serial.test(modelo_var, lags.pt = 10, type = "PT.asymptotic")
+print(diag_serial)
+cat("\nInterpretación: p-value =", round(diag_serial$serial$p.value, 4), "\n")
+if (diag_serial$serial$p.value > 0.05) {
+  cat("✓ No se rechaza H0: residuos SIN autocorrelación (modelo bien especificado)\n")
+} else {
+  cat("✗ Se rechaza H0: residuos CON autocorrelación (considerar más rezagos)\n")
+}
+
+cat("\n--- Diagnóstico 2: Estabilidad del VAR (raíces características) ---\n")
+# Un VAR es ESTABLE si TODAS las raíces del polinomio característico
+# están DENTRO del círculo unitario (módulo < 1)
+# Si hay raíces fuera → el sistema es explosivo (no válido para inferencia)
+raices <- roots(modelo_var)
+cat("Módulo de las raíces características:\n")
+print(round(raices, 4))
+cat(sprintf("\nMáxima raíz: %.4f\n", max(raices)))
+if (max(raices) < 1) {
+  cat("✓ VAR ESTABLE: todas las raíces dentro del círculo unitario\n")
+} else {
+  cat("✗ VAR INESTABLE: hay raíces fuera del círculo unitario\n")
+}
+```
+
+# 5. Causalidad de Granger.
+
+```{r}
+
+cat("\n¿La incertidumbre (EPU) Granger-causa al Tipo de Cambio?\n")
+granger_epu_tc <- causality(modelo_var, cause = "dEPU")
+print(granger_epu_tc$Granger)
+
+cat("\n¿El Tipo de Cambio Granger-causa a la incertidumbre (EPU)?\n")
+granger_tc_epu <- causality(modelo_var, cause = "dTC")
+print(granger_tc_epu$Granger)
+
+cat("\n¿El IPC Granger-causa al Tipo de Cambio?\n")
+granger_ipc_tc <- causality(modelo_var, cause = "dIPC")
+print(granger_ipc_tc$Granger)
+
+# Tabla resumen de Causalidad de Granger
+tabla_granger <- data.frame(
+  Hipótesis    = c("EPU → TC", "TC → EPU", "IPC → TC"),
+  Estadístico  = c(round(granger_epu_tc$Granger$statistic, 3),
+                   round(granger_tc_epu$Granger$statistic, 3),
+                   round(granger_ipc_tc$Granger$statistic, 3)),
+  p_valor      = c(round(granger_epu_tc$Granger$p.value, 4),
+                   round(granger_tc_epu$Granger$p.value, 4),
+                   round(granger_ipc_tc$Granger$p.value, 4)),
+  Conclusión   = c(
+    ifelse(granger_epu_tc$Granger$p.value < 0.05, "Causalidad detectada", "Sin causalidad"),
+    ifelse(granger_tc_epu$Granger$p.value < 0.05, "Causalidad detectada", "Sin causalidad"),
+    ifelse(granger_ipc_tc$Granger$p.value < 0.05, "Causalidad detectada", "Sin causalidad")
+  )
+)
+cat("\n--- TABLA RESUMEN CAUSALIDAD DE GRANGER ---\n")
+print(tabla_granger)
+print(xtable(tabla_granger,
+             caption = "Pruebas de Causalidad de Granger",
+             label = "tab:granger"),
+      include.rownames = FALSE)
+
+
+```
+
+# 6. ANÁLISIS IMPULSO-RESPUESTA (IRF)
+
+```{r}
+
+irf_tc <- irf(modelo_var,
+              impulse  = "dEPU",    # Shock que aplicamos (en EPU)
+              response = "dTC",     # Variable que observamos responder
+              n.ahead  = 20,        # Horizonte: 20 días hacia adelante
+              boot     = TRUE,      # Bootstrap para intervalos de confianza
+              ci       = 0.95,      # Intervalo de confianza al 95%
+              runs     = 500)       # 500 repeticiones bootstrap
+
+
+
+```
+
+# 6. MODELO GARCH(1,1) (Requisito de Volatilidad)
+
+```{r}
+
+# Usar rendimientos del tipo de cambio (en porcentaje para mejor estimación)
+rendimientos_tc <- df$ret_TC * 100
+rendimientos_tc <- rendimientos_tc[!is.na(rendimientos_tc)]
+
+# Especificar el modelo GARCH(1,1) con distribución t de Student
+# La dist. t captura las "colas pesadas" típicas en datos financieros
+especificacion_garch <- ugarchspec(
+  variance.model = list(
+    model        = "sGARCH",  # GARCH estándar
+    garchOrder   = c(1, 1)    # GARCH(1,1): un rezago ARCH y uno GARCH
+  ),
+  mean.model = list(
+    armaOrder    = c(1, 0),   # Media: AR(1) para capturar autocorrelación
+    include.mean = TRUE
+  ),
+  distribution.model = "std"  # Distribución t (más robusta que normal)
+)
+
+cat("\nEstimando GARCH(1,1)...\n")
+modelo_garch <- ugarchfit(
+  spec = especificacion_garch,
+  data = rendimientos_tc,
+  solver = "hybrid"           # Método numérico más robusto
+)
+
+cat("\nResultados del GARCH(1,1):\n")
+print(modelo_garch)
+
+# Extraer parámetros clave
+coef_garch <- coef(modelo_garch)
+alpha_garch <- coef_garch["alpha1"]
+beta_garch  <- coef_garch["beta1"]
+omega_garch <- coef_garch["omega"]
+
+cat(sprintf("\n--- Parámetros estimados ---\n"))
+cat(sprintf("  ω (omega):  %.6f  — varianza base\n", omega_garch))
+cat(sprintf("  α (alpha1): %.4f      — impacto de shocks pasados\n", alpha_garch))
+cat(sprintf("  β (beta1):  %.4f      — persistencia de volatilidad\n", beta_garch))
+cat(sprintf("  α + β:      %.4f      — [debe ser < 1 para estacionariedad]\n",
+            alpha_garch + beta_garch))
+
+if ((alpha_garch + beta_garch) < 1) {
+  cat("  ✓ Proceso ESTACIONARIO en covarianza\n")
+} else {
+  cat("  ✗ Proceso NO estacionario (considerar IGARCH)\n")
+}
+
+# Extraer volatilidad condicional estimada (σ_t)
+vol_condicional <- sigma(modelo_garch)
+
+# Prueba de efectos ARCH en residuos (¿se capturó toda la heterocedasticidad?)
+# H0: No hay efectos ARCH residuales (lo que queremos)
+cat("\n--- Prueba de efectos ARCH residuales ---\n")
+# Usamos los residuos estandarizados del GARCH
+resid_estand <- residuals(modelo_garch, standardize = TRUE)
+arch_test    <- Box.test(resid_estand^2, lag = 10, type = "Ljung-Box")
+cat("Ljung-Box sobre residuos² (prueba ARCH):\n")
+cat(sprintf("  Estadístico Q: %.3f\n", arch_test$statistic))
+cat(sprintf("  p-value: %.4f\n", arch_test$p.value))
+if (arch_test$p.value > 0.05) {
+  cat("  ✓ No quedan efectos ARCH: el GARCH(1,1) capturó bien la volatilidad\n")
+} else {
+  cat("  ✗ Aún quedan efectos ARCH: considerar GARCH(1,2) o GJR-GARCH\n")
+}
+
+```
